@@ -1809,6 +1809,27 @@ func ParseStatsQuery(s string, timestamp int64) (*Query, error) {
 	return q, nil
 }
 
+func ParsePipes(s string) (*Query, error) {
+	lex := newLexer(s, time.Now().UnixNano())
+
+	pipes, err := parsePipes(lex)
+	if err != nil {
+		return nil, err
+	}
+	if !lex.isEnd() {
+		return nil, fmt.Errorf("unexpected unparsed tail; context: [%s]; tail: [%s]", lex.context(), lex.rawToken+lex.s)
+	}
+
+	q := &Query{
+		f:         &filterNoop{},
+		pipes:     pipes,
+		timestamp: lex.currentTimestamp,
+	}
+	q.optimize()
+	q.initStatsRateFuncsFromTimeFilter()
+	return q, nil
+}
+
 // HasGlobalTimeFilter returns true when query contains a global time filter.
 func (q *Query) HasGlobalTimeFilter() bool {
 	start, end := q.GetFilterTimeRange()
@@ -3742,6 +3763,55 @@ func (q *Query) isStarQuery() bool {
 	default:
 		return false
 	}
+}
+
+func ApplyQueryToRow(q *Query, rows *LogRows) {
+	rows.ForEachRow(func(_ uint64, r *InsertRow) {
+		if q.f != nil && !q.f.matchRow(r.Fields) {
+			return
+		}
+
+		br := &blockResult{}
+		br.mustInitFromRows([][]Field{r.Fields})
+
+		stopCh := make(chan struct{})
+		defer close(stopCh)
+
+		var result []Field
+		writeFinalBlock := func(_ uint, br *blockResult) {
+			cs := br.getColumns()
+			for _, c := range cs {
+				values := c.getValues(br)
+				if len(values) == 0 {
+					continue
+				}
+				if len(values) != 1 {
+					panic(fmt.Errorf("unexpected rows count: expected 1, got %d", len(values)))
+				}
+				result = append(result, Field{
+					Name:  c.name,
+					Value: values[0],
+				})
+			}
+		}
+		noop := newNoopPipeProcessor(stopCh, writeFinalBlock)
+
+		concurrency := cgroup.AvailableCPUs()
+
+		// Initialize pipe processors.
+		procChain := noop
+		for i := len(q.pipes) - 1; i >= 0; i-- {
+			p := q.pipes[i]
+			cancel := func() {
+				panic(fmt.Errorf("BUG: pipe %T was canceled", p))
+			}
+			proc := p.newPipeProcessor(concurrency, stopCh, cancel, procChain)
+			procChain = proc
+		}
+
+		// Evaluate the pipes.
+		procChain.writeBlock(0, br)
+	})
 }
 
 func getFieldNameFromPipes(pipes []pipe) (string, error) {
